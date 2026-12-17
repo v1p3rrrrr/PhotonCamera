@@ -87,28 +87,28 @@ vec4 projectionWeights(float f) {
 }
 
 // A complete footprint inside the real CFA planes needs no per-tap bounds
-// checks. Explicit rows also avoid dynamic loop/channel indexing on mobile.
-vec4 cubicRow(ivec2 p, vec4 w) {
-    return imageLoad(alterTexture, p) * w.x
-         + imageLoad(alterTexture, p + ivec2(1,0)) * w.y
-         + imageLoad(alterTexture, p + ivec2(2,0)) * w.z
-         + imageLoad(alterTexture, p + ivec2(3,0)) * w.w;
+// checks. Only R and B (.ra) are needed here; .gb are sampled on the green lattice.
+vec2 cubicRowRa(ivec2 p, vec4 w) {
+    return imageLoad(alterTexture, p).ra * w.x
+         + imageLoad(alterTexture, p + ivec2(1,0)).ra * w.y
+         + imageLoad(alterTexture, p + ivec2(2,0)).ra * w.z
+         + imageLoad(alterTexture, p + ivec2(3,0)).ra * w.w;
 }
 
-vec4 cubicInterior(ivec2 lo, vec4 wx, vec4 wy) {
-    vec4 a = imageLoad(alterTexture, lo);
-    vec4 b = imageLoad(alterTexture, lo + ivec2(1,0));
-    vec4 c = imageLoad(alterTexture, lo + ivec2(0,1));
-    vec4 d = imageLoad(alterTexture, lo + ivec2(1));
-    vec4 row1 = imageLoad(alterTexture, lo + ivec2(-1,0)) * wx.x
+vec2 cubicInteriorRa(ivec2 lo, vec4 wx, vec4 wy) {
+    vec2 a = imageLoad(alterTexture, lo).ra;
+    vec2 b = imageLoad(alterTexture, lo + ivec2(1,0)).ra;
+    vec2 c = imageLoad(alterTexture, lo + ivec2(0,1)).ra;
+    vec2 d = imageLoad(alterTexture, lo + ivec2(1)).ra;
+    vec2 row1 = imageLoad(alterTexture, lo + ivec2(-1,0)).ra * wx.x
               + a * wx.y + b * wx.z
-              + imageLoad(alterTexture, lo + ivec2(2,0)) * wx.w;
-    vec4 row2 = imageLoad(alterTexture, lo + ivec2(-1,1)) * wx.x
+              + imageLoad(alterTexture, lo + ivec2(2,0)).ra * wx.w;
+    vec2 row2 = imageLoad(alterTexture, lo + ivec2(-1,1)).ra * wx.x
               + c * wx.y + d * wx.z
-              + imageLoad(alterTexture, lo + ivec2(2,1)) * wx.w;
-    vec4 value = cubicRow(lo + ivec2(-1,-1), wx) * wy.x
+              + imageLoad(alterTexture, lo + ivec2(2,1)).ra * wx.w;
+    vec2 value = cubicRowRa(lo + ivec2(-1,-1), wx) * wy.x
                + row1 * wy.y + row2 * wy.z
-               + cubicRow(lo + ivec2(-1,2), wx) * wy.w;
+               + cubicRowRa(lo + ivec2(-1,2), wx) * wy.w;
     return clamp(value, min(min(a,b),min(c,d)), max(max(a,b),max(c,d)));
 }
 
@@ -158,7 +158,7 @@ vec2 fourTapGreenObservation(vec2 quad, bool bounded) {
     for (int i=0;i<4;++i) {
         ivec2 uv=lo+ivec2(i-1,-2);
         ivec2 raw=ivec2(uv.x+uv.y+1,uv.x-uv.y);
-        ivec2 at=ivec2(floor(vec2(raw)*0.5));
+        ivec2 at=raw >> 1;
         vec2 a=greenPairTexel(at,interior);
         vec2 b=greenPairTexel(at+ivec2(1,-1),interior);
         vec2 c=greenPairTexel(at+ivec2(2,-2),interior);
@@ -199,14 +199,14 @@ vec4 sampleCfa(vec2 p) {
     vec4 value;
     if (all(greaterThanEqual(lo-ivec2(1),cfaShift))
             && all(lessThan(lo+ivec2(2),rawHalf))) {
-        value=cubicInterior(lo,wx,wy);
+        value.ra=cubicInteriorRa(lo,wx,wy);
     } else {
-        value=vec4(0.0);
+        vec2 ra=vec2(0.0);
         for (int j=0;j<4;++j) for (int i=0;i<4;++i)
-            value+=cfaTexel(lo+ivec2(i-1,j-1))*wx[i]*wy[j];
-        vec4 a=cfaTexel(lo),b=cfaTexel(lo+ivec2(1,0));
-        vec4 c=cfaTexel(lo+ivec2(0,1)),d=cfaTexel(lo+ivec2(1));
-        value=clamp(value,min(min(a,b),min(c,d)),max(max(a,b),max(c,d)));
+            ra+=cfaTexel(lo+ivec2(i-1,j-1)).ra*wx[i]*wy[j];
+        vec2 a=cfaTexel(lo).ra,b=cfaTexel(lo+ivec2(1,0)).ra;
+        vec2 c=cfaTexel(lo+ivec2(0,1)).ra,d=cfaTexel(lo+ivec2(1)).ra;
+        value.ra=clamp(ra,min(min(a,b),min(c,d)),max(max(a,b),max(c,d)));
     }
     // Bound the two green outputs by enclosing sites on their actual lattice.
     value.gb=fourTapGreenObservation(p,true);
@@ -430,11 +430,6 @@ void main() {
     ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outSize = imageSize(outTexture);
     if (any(greaterThanEqual(xy, outSize))) return;
-    vec4 w[4];
-    w[3] = windowxy4((TILE*xy)%TILE_AL);
-    w[2] = windowxy4((TILE*xy)%TILE_AL + ivec2(TILE_AL,0));
-    w[1] = windowxy4((TILE*xy)%TILE_AL + ivec2(0,TILE_AL));
-    w[0] = windowxy4((TILE*xy)%TILE_AL + ivec2(TILE_AL));
     vec4 alignedSum = vec4(0.0);
 #if !GYRO_WARP && HALIDE_SAMPLING > 0 && (HALIDE_MOTION_FIELD || CFA_RESIDUAL_FUSION)
     vec2 displacement = tileMotion(xy);
@@ -453,11 +448,18 @@ void main() {
 #endif
 #endif
 #else
+    ivec2 modXY = (TILE * xy) % TILE_AL;
+    vec4 wx = vec4(window(float(modXY.x)), window(float(modXY.x + 1)),
+                   window(float(modXY.x + TILE_AL)), window(float(modXY.x + TILE_AL + 1)));
+    vec4 wy = vec4(window(float(modXY.y)), window(float(modXY.y + 1)),
+                   window(float(modXY.y + TILE_AL)), window(float(modXY.y + TILE_AL + 1)));
 #if !GYRO_WARP && HALIDE_SAMPLING >= 3
+    vec4 firstAlignment = vec4(0.0), firstSample = vec4(0.0);
     vec4 previousAlignment = vec4(0.0), previousSample = vec4(0.0);
 #endif
+    ivec2 baseT = (TILE * xy) / TILE_AL;
     for (int i = 0; i < 4; i++) {
-        ivec2 xyT = clamp(ivec2((TILE*xy)/TILE_AL + ivec2(i % 2, i / 2)),ivec2(0),alignmentSize-1);
+        ivec2 xyT = clamp(baseT + ivec2(i & 1, i >> 1), ivec2(0), alignmentSize - 1);
         vec4 alignLoad = texelFetch(alignmentTexture, xyT + shift, 0);
 #if GYRO_WARP
         vec2 residual = vec4ToAlignment(alignLoad);
@@ -468,8 +470,14 @@ void main() {
         vec4 bayerAlter;
         if (i > 0 && all(equal(alignLoad, previousAlignment))) {
             bayerAlter = previousSample;
+        } else if (i > 1 && all(equal(alignLoad, firstAlignment))) {
+            bayerAlter = firstSample;
         } else {
             bayerAlter = sampleCfa(vec2(xy) + vec4ToAlignment(alignLoad));
+        }
+        if (i == 0) {
+            firstAlignment = alignLoad;
+            firstSample = bayerAlter;
         }
         previousAlignment = alignLoad;
         previousSample = bayerAlter;
@@ -480,7 +488,9 @@ void main() {
         ivec2 aligned = clamp(xy + align, ivec2(0), outSize - ivec2(1));
         vec4 bayerAlter = imageLoad(alterTexture, aligned);
 #endif
-        alignedSum += bayerAlter * w[i];
+        vec2 wxSel = (i & 1) == 0 ? wx.zw : wx.xy;
+        vec2 wySel = i < 2 ? wy.zw : wy.xy;
+        alignedSum += bayerAlter * (wxSel.xyxy * wySel.xxyy);
     }
 #endif
 

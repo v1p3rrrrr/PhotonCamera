@@ -33,7 +33,7 @@ gpu::ImageWorkgroup ShaderLibrary::workgroup(kp::Manager& gpu, std::string_view 
     if (std::find(rowShaders.begin(), rowShaders.end(), shaderName) != rowShaders.end() &&
         usesRowShaders(gpu) && height <= gpu.getDeviceProperties().limits.maxComputeWorkGroupCount[1])
         return {ESD4D_ROW_WIDTH, 1};
-    return {};
+    return {16, 8};
 }
 
 std::vector<std::uint32_t> ShaderLibrary::load(const std::string& name, gpu::ImageWorkgroup shape) {

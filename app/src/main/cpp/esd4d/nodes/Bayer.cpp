@@ -50,7 +50,26 @@ void packUnitExposure(const Sensor& s, const Geometry& g, const std::uint16_t* p
             *dst++ = packPair(top[0], top[0]);
             *dst++ = packPair(bottom[0], bottom[0]);
         }
-        for (int x = g.shiftX; x < s.width - g.shiftX; x += 2) {
+        int x = g.shiftX;
+        const int end = s.width - g.shiftX;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        for (; x + 8 <= end; x += 8, dst += 8) {
+            const auto t = vld1q_u16(top + x);
+            const auto b = vld1q_u16(bottom + x);
+            if (vmaxvq_u16(vmaxq_u16(t, b)) <= 0x3c00) {
+                uint32x4x2_t interleaved;
+                interleaved.val[0] = vreinterpretq_u32_u16(t);
+                interleaved.val[1] = vreinterpretq_u32_u16(b);
+                vst2q_u32(dst, interleaved);
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    dst[2 * i] = packPair(top[x + 2 * i], top[x + 2 * i + 1]);
+                    dst[2 * i + 1] = packPair(bottom[x + 2 * i], bottom[x + 2 * i + 1]);
+                }
+            }
+        }
+#endif
+        for (; x < end; x += 2) {
             *dst++ = packPair(top[x], top[x + 1]);
             *dst++ = packPair(bottom[x], bottom[x + 1]);
         }

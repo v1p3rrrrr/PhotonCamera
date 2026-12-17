@@ -5,8 +5,13 @@
 #include "BurstPipeline.hpp"
 #include "framework/kompute/ComputeContext.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace photon::esd4d {
 namespace {
@@ -38,20 +43,70 @@ void NormalizeFrames::run(BurstState& state) {
     auto& frames = state.frames;
     const auto geometry = validateInputs(options, frames);
     const bool streamAlternates = state.useHalide;
-    for (auto& frame : frames) {
+    const auto raw10Bytes = (uint64_t(options.sensor.width) * options.sensor.height * 10 + 7) / 8;
+    std::vector<std::size_t> work;
+    work.reserve(frames.size());
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const auto& frame = frames[i];
         if (!std::isfinite(frame.layerMultiplier) || frame.layerMultiplier <= 0 ||
             !std::isfinite(frame.exposure()))
             throw std::invalid_argument("Invalid exposure multiplier");
         if (!frame.packedRaw10.empty()) {
             // The detector and alignment worker can read the same packed alternates.
-            if (frame.packedRaw10.size() < (uint64_t(options.sensor.width) * options.sensor.height * 10 + 7) / 8)
+            if (frame.packedRaw10.size() < raw10Bytes)
                 throw std::invalid_argument("Invalid packed RAW10 plane");
-            if (!streamAlternates || &frame == &frames.front()) frame.useDecodedRaw10(frame.unpackRaw10(options.sensor));
+            if (!streamAlternates || i == 0) work.push_back(i);
+        } else {
+            work.push_back(i);
+        }
+    }
+
+    auto processOne = [&](std::size_t idx) {
+        auto& frame = frames[idx];
+        if (!frame.packedRaw10.empty()) {
+            frame.useDecodedRaw10(frame.unpackRaw10(options.sensor));
         } else {
             normalizeBayer(options.sensor, frame.pixels, frame.format);
             frame.format = SampleFormat::NormalizedF16;
         }
+    };
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t workerCount = std::min<std::size_t>(work.size(), std::clamp(hw, 1u, 4u));
+    if (workerCount <= 1) {
+        for (std::size_t idx : work) processOne(idx);
+    } else {
+        std::atomic<std::size_t> next{0};
+        std::mutex errorMutex;
+        std::exception_ptr error;
+        auto runWorker = [&] {
+            while (true) {
+                const std::size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+                if (pos >= work.size()) break;
+                try {
+                    processOne(work[pos]);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(errorMutex);
+                    if (!error) error = std::current_exception();
+                    next.store(work.size(), std::memory_order_relaxed);
+                    break;
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workerCount - 1);
+        try {
+            for (std::size_t t = 1; t < workerCount; ++t) threads.emplace_back(runWorker);
+        } catch (...) {
+            next.store(work.size(), std::memory_order_relaxed);
+            for (auto& t : threads) t.join();
+            throw;
+        }
+        runWorker();
+        for (auto& t : threads) t.join();
+        if (error) std::rethrow_exception(error);
     }
+
     checkMergeLimits(state.context, geometry, options.tunables.mergeType != MergeType::current);
     state.result.geometry = geometry;
 }
