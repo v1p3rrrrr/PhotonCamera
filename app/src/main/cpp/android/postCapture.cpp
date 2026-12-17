@@ -239,7 +239,7 @@ static void render(
         photon::CaptureTimings wall, gpu;
         p.timings = &wall;
         p.gpuTimings = &gpu;
-        SdrImage gain{};
+        SdrReadback gain{};
         auto readback = renderPostReadback(*ctx, size, input, bytes / 2, p, shot.flag("hdr") ? &gain : nullptr, gainScale);
         env->SetLongField(self, shot.field("postProcessingNs", "J"), wall.total().count());
         check(env);
@@ -253,7 +253,7 @@ static void render(
         saveTiming("wallStages", wall);
         saveTiming("gpuStages", gpu);
         __android_log_print(ANDROID_LOG_INFO, "PostPipeline", "C++ Vulkan rendered %dx%d, Ultra HDR=%d",
-                            readback.size.x, readback.size.y, !gain.pixels.empty());
+                            readback.size.x, readback.size.y, bool(gain.pixels));
         auto frame = std::make_unique<photon::android::NativeFrame>(
                 std::move(ctx), std::move(readback), std::move(gain), gainScale);
         auto adopt = env->GetMethodID(env->GetObjectClass(output), "adopt", "(JIIII)V");

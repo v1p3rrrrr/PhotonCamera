@@ -15,11 +15,11 @@ using namespace shaders;
 namespace {
 class RenderGainMap final : public PostNode {
   public:
-    RenderGainMap(float scale, SdrImage& output) : scale_(scale), output_(output) {}
+    RenderGainMap(float scale, SdrReadback& output) : scale_(scale), output_(output) {}
 
   private:
     float scale_;
-    SdrImage& output_;
+    SdrReadback& output_;
     void run(PostState&) override;
 };
 
@@ -48,8 +48,9 @@ void RenderGainMap::run(PostState& s) {
     program.setVar(hdr_gainmap::uEps, 1.f / 64);
     const auto output = s.sdr(base.size);
     program.bindInputs(hdr_gainmap::InputBuffer(base), hdr_gainmap::LBuffer(s.sceneLuma)).writeTo(output);
-    output_ = {base.size, s.readbackSdr(output, false)->vector()};
+    auto readback = s.readbackSdr(output, false);
+    output_ = {base.size, std::shared_ptr<const uint32_t>(readback, readback->data())};
 }
 
-PHOTON_NODE(RenderGainMap, (float, SdrImage&));
+PHOTON_NODE(RenderGainMap, (float, SdrReadback&));
 } // namespace photon::post

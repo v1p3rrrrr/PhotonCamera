@@ -122,7 +122,7 @@ SampledR16f PostState::uploadLinearR16f(const std::vector<uint16_t>& texels, Siz
 template <class T>
 std::shared_ptr<kp::TensorT<T>> PostState::readbackImage(const std::shared_ptr<kp::Image>& image,
                                                        size_t elements, bool resumeStage) {
-    auto host = gpu.tensorT<T>(elements, MemoryType::eHost);
+    auto host = gpu.tensorT<T>(elements, MemoryType::eHostRead);
     sequence.record(std::make_shared<CopyTextureToHost>(image, host));
     submitReadback(resumeStage);
     return host;
@@ -141,8 +141,8 @@ std::vector<uint32_t> PostState::readbackRgba(const Rgba& plane) {
 }
 
 void PostState::finishGather(const HistogramSamples& samples) {
-    sequence.record<kp::OpMemoryBarrier>(Resources{samples.words}, vk::AccessFlagBits::eShaderWrite,
-        vk::AccessFlagBits::eHostRead, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost);
+    sequence.record<kp::OpMemoryBarrier>(Resources{samples.words}, vk::AccessFlagBits::eTransferWrite,
+        vk::AccessFlagBits::eHostRead, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost);
     if (samples.source == HistogramSource::gainMap) {
         // The base uses every pixel. Copy it once, alongside scene samples, and retain it for delivery.
         outputReadback = readbackSdr(displayOutput, false);
@@ -164,6 +164,10 @@ void PostState::download(const Resources& buffers, bool resumeStage) {
         vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer);
     sequence.record<kp::OpSyncLocal>(buffers);
     submitReadback(resumeStage);
+}
+
+void PostState::flushBatch() {
+    submitReadback(true);
 }
 
 void PostState::submitReadback(bool resumeStage) {

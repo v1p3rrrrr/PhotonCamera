@@ -16,7 +16,7 @@ struct CaptureStages {
     const PostPipelineSettings& settings;
     Size work;
     bool cropped;
-    SdrImage* hdrGainMap;
+    SdrReadback* hdrGainMap;
     float gainMapScale;
 };
 struct DisplayStages {

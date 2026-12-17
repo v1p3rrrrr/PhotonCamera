@@ -110,12 +110,19 @@ SdrImage renderPostPipeline(gpu::ComputeContext& context, Size image, const std:
 void renderPostPipelineTo(gpu::ComputeContext& context, Size image, const uint16_t* merged, size_t sampleCount,
                           const PostPipelineSettings& p, SdrImage* ultraHdrGainMap, float gainMapScale,
                           const std::function<void(Size, const uint32_t*)>& writeOutput) {
-    auto result = renderPostReadback(context, image, merged, sampleCount, p, ultraHdrGainMap, gainMapScale);
+    SdrReadback gain{};
+    auto result = renderPostReadback(context, image, merged, sampleCount, p,
+                                     ultraHdrGainMap ? &gain : nullptr, gainMapScale);
+    if (ultraHdrGainMap && gain.pixels) {
+        ultraHdrGainMap->size = gain.size;
+        const auto* pixels = gain.pixels.get();
+        ultraHdrGainMap->pixels.assign(pixels, pixels + size_t(gain.size.x) * gain.size.y);
+    }
     writeOutput(result.size, result.pixels.get());
 }
 
 SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const uint16_t* merged,
-                               size_t sampleCount, const PostPipelineSettings& p, SdrImage* ultraHdrGainMap,
+                               size_t sampleCount, const PostPipelineSettings& p, SdrReadback* ultraHdrGainMap,
                                float gainMapScale) {
     auto& gpu = context.device();
     const auto linearSettings = p.linearSettings();
@@ -158,7 +165,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     s.gpuTimings = &stamps;
     s.freshKernelMap = std::move(freshKernelMap);
     stamps.begin("input");
-    const auto sink = s.sdr(oriented);
+    const Sdr sink{{}, oriented};
     s.captureSize = capture;
     s.mergeKernelMap = &p.kernelMap;
     s.denoiseSupport = p.denoiseSupport.get();
@@ -194,7 +201,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     auto host = s.outputReadback;
     if (!host) {
         stamps.begin("outputReadback");
-        host = s.readbackSdr(sink, false);
+        host = s.readbackSdr(s.displayOutput, false);
     }
     if (p.timings) p.timings->mark("finalSubmitAndReadback");
     stamps.collect();
@@ -230,10 +237,10 @@ SdrImage finishDisplay(gpu::ComputeContext& ctx, const RgbaImage& input, const D
     s.rgb = s.uploadRgba(input);
     s.sharpenScale = graph.upscaleSharpenScale;
     s.destination = s.rgba(input.size);
-    const auto out = s.sdr(size);
+    const Sdr out{{}, size};
     const DisplayStages stages{display, graph, out};
     auto nodes = buildDefaultPipeline(nullptr, nullptr, &stages);
     nodes.runAll(s);
-    return {size, s.readbackSdr(out)->vector()};
+    return {size, s.readbackSdr(s.displayOutput)->vector()};
 }
 } // namespace photon::post

@@ -6,6 +6,25 @@
 
 namespace photon::post {
 namespace {
+class CopyBufferToHost final : public kp::OpBase {
+  public:
+    CopyBufferToHost(std::shared_ptr<kp::Tensor> src, std::shared_ptr<kp::Tensor> dst)
+        : src_(std::move(src)), dst_(std::move(dst)) {}
+    void record(const vk::CommandBuffer& cmd) override {
+        using Access = vk::AccessFlagBits;
+        using Stage = vk::PipelineStageFlagBits;
+        src_->recordPrimaryMemoryBarrier(cmd, Access::eShaderWrite, Access::eTransferRead,
+                                         Stage::eComputeShader, Stage::eTransfer);
+        cmd.copyBuffer(*src_->getPrimaryBuffer(), *dst_->getPrimaryBuffer(),
+                       vk::BufferCopy(0, 0, dst_->memorySize()));
+    }
+    void preEval(const vk::CommandBuffer&) override {}
+    void postEval(const vk::CommandBuffer&) override {}
+  private:
+    std::shared_ptr<kp::Tensor> src_;
+    std::shared_ptr<kp::Tensor> dst_;
+};
+
 template <Format F> void checkPlane(const Plane<F>& plane) {
     const auto& image = plane.memory;
     constexpr unsigned channels = F == Format::rgba16f ? 4 : 1;
@@ -41,12 +60,14 @@ class GatherHistogram final : public PostNode {
         const uint64_t count = uint64_t(rowWords) * size.y;
         if (count * 4 > s.gpu.getDeviceProperties().limits.maxStorageBufferRange || count * 4 > INT32_MAX)
             throw std::length_error("Histogram samples exceed storage buffer limits");
-        auto words = s.gpu.tensorT<uint32_t>(count, kp::Memory::MemoryTypes::eHost);
+        auto deviceWords = s.gpu.tensorT<uint32_t>(count, kp::Memory::MemoryTypes::eStorage);
+        auto words = s.gpu.tensorT<uint32_t>(count, kp::Memory::MemoryTypes::eHostRead);
         // R16F packs two adjacent samples per invocation; the binding keeps the logical extent.
         const Size grid{bits == 16 ? rowWords : size.x, size.y};
         auto program = s.passes.useProgram<Shader>(grid);
         program.setVar(Shader::uStep, histogram::gatherStep);
-        program.bindInputs(Shader::InputBuffer(input)).writeTo(Shader::Samples({words, size}));
+        program.bindInputs(Shader::InputBuffer(input)).writeTo(Shader::Samples({deviceWords, size}));
+        s.sequence.record(std::make_shared<CopyBufferToHost>(deviceWords, words));
         s.finishGather({source_, size, rowWords * 4, words});
     }
 };

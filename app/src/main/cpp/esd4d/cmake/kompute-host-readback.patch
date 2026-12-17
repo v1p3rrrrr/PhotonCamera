@@ -1,0 +1,202 @@
+﻿diff --git a/src/Memory.cpp b/src/Memory.cpp
+--- a/src/Memory.cpp
++++ b/src/Memory.cpp
+@@ -43,6 +43,8 @@ Memory::toString(Memory::MemoryTypes dt)
+             return "eHost";
+         case MemoryTypes::eStorage:
+             return "eStorage";
++        case MemoryTypes::eHostRead:
++            return "eHostRead";
+         default:
+             return "unknown";
+     }
+@@ -140,6 +142,18 @@ Memory::rawData()
+     }
+     return this->mRawData;
+ }
++
++void
++Memory::invalidateHost()
++{
++    if (this->mMemoryType == MemoryTypes::eHostRead &&
++        !this->mHostCoherent &&
++        this->mRawData &&
++        this->mPrimaryMemory) {
++        vk::MappedMemoryRange mappedRange(*this->mPrimaryMemory, 0, VK_WHOLE_SIZE);
++        this->mDevice->invalidateMappedMemoryRanges(1, &mappedRange);
++    }
++}
+ 
+ void
+ Memory::setData(const void* data, size_t size)
+@@ -162,23 +176,30 @@ Memory::mapRawData()
+ 
+     std::shared_ptr<vk::DeviceMemory> hostVisibleMemory = nullptr;
+ 
+-    if (this->mMemoryType == MemoryTypes::eHost ||
+-        this->mMemoryType == MemoryTypes::eDeviceAndHost) {
++    if (this->mMemoryType == MemoryTypes::eHost ||
++        this->mMemoryType == MemoryTypes::eDeviceAndHost ||
++        this->mMemoryType == MemoryTypes::eHostRead) {
+         hostVisibleMemory = this->mPrimaryMemory;
+     } else if (this->mMemoryType == MemoryTypes::eDevice) {
+         hostVisibleMemory = this->mStagingMemory;
+     } else {
+         KP_LOG_WARN("Kompute Memory mapping data not supported on {} memory",
+                     Memory::toString(this->memoryType()));
+         return;
+     }
+ 
+-    vk::DeviceSize size = this->memorySize();
+-
+-    // Given we request coherent host memory we don't need to invalidate /
+-    // flush
++    const vk::DeviceSize size =
++      this->mMemoryType == MemoryTypes::eHostRead
++        ? VK_WHOLE_SIZE
++        : vk::DeviceSize(this->memorySize());
++
+     this->mRawData = this->mDevice->mapMemory(
+       *hostVisibleMemory, 0, size, vk::MemoryMapFlags());
+ 
++    if (this->mMemoryType == MemoryTypes::eHostRead && !this->mHostCoherent) {
++        vk::MappedMemoryRange mappedRange(*hostVisibleMemory, 0, VK_WHOLE_SIZE);
++        this->mDevice->invalidateMappedMemoryRanges(1, &mappedRange);
++    }
++
+     this->mUnmapMemory = true;
+ }
+@@ -193,21 +214,24 @@ Memory::unmapRawData()
+ 
+     std::shared_ptr<vk::DeviceMemory> hostVisibleMemory = nullptr;
+ 
+-    if (this->mMemoryType == MemoryTypes::eHost ||
+-        this->mMemoryType == MemoryTypes::eDeviceAndHost) {
++    if (this->mMemoryType == MemoryTypes::eHost ||
++        this->mMemoryType == MemoryTypes::eDeviceAndHost ||
++        this->mMemoryType == MemoryTypes::eHostRead) {
+         hostVisibleMemory = this->mPrimaryMemory;
+     } else if (this->mMemoryType == MemoryTypes::eDevice) {
+         hostVisibleMemory = this->mStagingMemory;
+     } else {
+         KP_LOG_WARN("Kompute Memory mapping data not supported on {} memory",
+                     Memory::toString(this->memoryType()));
+         return;
+     }
+ 
+-    vk::DeviceSize size = this->memorySize();
+-    vk::MappedMemoryRange mappedRange(*hostVisibleMemory, 0, size);
+-    this->mDevice->flushMappedMemoryRanges(1, &mappedRange);
++    if (this->mMemoryType != MemoryTypes::eHostRead) {
++        vk::DeviceSize size = this->memorySize();
++        vk::MappedMemoryRange mappedRange(*hostVisibleMemory, 0, size);
++        this->mDevice->flushMappedMemoryRanges(1, &mappedRange);
++    }
+     this->mDevice->unmapMemory(*hostVisibleMemory);
+ 
+     this->mUnmapMemory = false;
+ }
+@@ -240,6 +264,9 @@ Memory::getPrimaryMemoryPropertyFlags()
+         case MemoryTypes::eStorage:
+             return vk::MemoryPropertyFlagBits::eDeviceLocal;
+             break;
++        case MemoryTypes::eHostRead:
++            return vk::MemoryPropertyFlagBits::eHostVisible;
++            break;
+         default:
+             throw std::runtime_error("Kompute Memory invalid memory type");
+     }
+diff --git a/src/Tensor.cpp b/src/Tensor.cpp
+--- a/src/Tensor.cpp
++++ b/src/Tensor.cpp
+@@ -308,6 +308,9 @@ Tensor::getPrimaryBufferUsageFlags()
+                    vk::BufferUsageFlagBits::eTransferSrc |
+                    vk::BufferUsageFlagBits::eTransferDst;
+             break;
++        case MemoryTypes::eHostRead:
++            return vk::BufferUsageFlagBits::eTransferDst;
++            break;
+         default:
+             throw std::runtime_error("Kompute Tensor invalid tensor type");
+     }
+@@ -413,22 +416,41 @@ Tensor::allocateBindMemory(std::shared_ptr<vk::Buffer> buffer,
+     vk::MemoryRequirements memoryRequirements =
+       this->mDevice->getBufferMemoryRequirements(*buffer);
+ 
+-    uint32_t memoryTypeIndex = -1;
+-    bool memoryTypeIndexFound = false;
+-    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; i++) {
+-        if (memoryRequirements.memoryTypeBits & (1 << i)) {
+-            if (((memoryProperties.memoryTypes[i]).propertyFlags &
+-                 memoryPropertyFlags) == memoryPropertyFlags) {
+-                memoryTypeIndex = i;
+-                memoryTypeIndexFound = true;
+-                break;
+-            }
+-        }
+-    }
++    const bool readback = this->mMemoryType == MemoryTypes::eHostRead;
++    uint32_t memoryTypeIndex = -1;
++    bool memoryTypeIndexFound = false;
++    int bestScore = -1;
++    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; i++) {
++        if (memoryRequirements.memoryTypeBits & (1u << i)) {
++            const auto flags = memoryProperties.memoryTypes[i].propertyFlags;
++            if ((flags & memoryPropertyFlags) == memoryPropertyFlags) {
++                if (!readback) {
++                    memoryTypeIndex = i;
++                    memoryTypeIndexFound = true;
++                    break;
++                }
++                const bool cached =
++                  bool(flags & vk::MemoryPropertyFlagBits::eHostCached);
++                const bool coherent =
++                  bool(flags & vk::MemoryPropertyFlagBits::eHostCoherent);
++                const int score = cached ? (coherent ? 2 : 3) : (coherent ? 1 : 0);
++                if (score > bestScore) {
++                    bestScore = score;
++                    memoryTypeIndex = i;
++                    memoryTypeIndexFound = true;
++                }
++            }
++        }
++    }
+     if (!memoryTypeIndexFound) {
+         throw std::runtime_error(
+           "Memory type index for buffer creation not found");
+     }
++    if (readback) {
++        this->mHostCoherent =
++          bool(memoryProperties.memoryTypes[memoryTypeIndex].propertyFlags &
++               vk::MemoryPropertyFlagBits::eHostCoherent);
++    }
+ 
+     KP_LOG_DEBUG(
+       "Kompute Tensor allocating memory index: {}, size {}, flags: {}",
+diff --git a/src/include/kompute/Memory.hpp b/src/include/kompute/Memory.hpp
+--- a/src/include/kompute/Memory.hpp
++++ b/src/include/kompute/Memory.hpp
+@@ -31,6 +31,7 @@ class Memory
+         eStorage = 2, ///< Type is Device memory (only)
+         eDeviceAndHost =
+           3, ///< Type is host-visible and host-coherent device memory
++        eHostRead = 4, ///< Type is cached host-readable transfer destination
+     };
+ 
+     enum class DataTypes
+@@ -234,6 +235,7 @@ class Memory
+      * @return Pointer to raw memory containing raw bytes data of Tensor/Image.
+      */
+     void* rawData();
++    void invalidateHost();
+ 
+     /**
+      * Sets / resets the data of the tensor/image which is directly done on the
+@@ -318,5 +320,6 @@ class Memory
+     void* mRawData = nullptr;
+     vk::DescriptorType mDescriptorType;
+     bool mUnmapMemory = false;
++    bool mHostCoherent = true;
+     uint32_t mX;
+     uint32_t mY;
+     

@@ -54,7 +54,7 @@ class StagedImageCopy final : public kp::OpBase {
 
 template <typename T>
 auto stageRead(kp::Manager& gpu, kp::Sequence& sequence, const MergeImage& image) {
-    auto staging = gpu.tensorT<T>(image->memorySize() / sizeof(T), host);
+    auto staging = gpu.tensorT<T>(image->memorySize() / sizeof(T), kp::Memory::MemoryTypes::eHostRead);
     sequence.record(std::make_shared<StagedImageCopy>(image, staging, StagedImageCopy::download));
     return staging;
 }
@@ -110,10 +110,11 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
     GpuTimings stamps(gpu, *sequence, fused ? device : nullptr);
     stamps.begin("referenceUpload");
     sequence->record<kp::OpMemoryBarrier>(writable, Access{}, shaderAccess, Stage::eTopOfPipe, Stage::eComputeShader);
+    for (auto& slot : slots) slot.emplace();
     // eval() below completes the transfer before the first alternate is packed.
     // Reuse the same mapped allocation instead of freeing and re-allocating it.
-    slots[0].upload = gpu.tensorT(base, host);
-    sequence->record(std::make_shared<StagedImageCopy>(accumulator[0], slots[0].upload, StagedImageCopy::upload));
+    slots[0]->upload = gpu.tensorT(base, host);
+    sequence->record(std::make_shared<StagedImageCopy>(accumulator[0], slots[0]->upload, StagedImageCopy::upload));
     TensorPass tensorPass, cachePass;
     if (fused) {
         if (wall) wall->mark("stageReference");
@@ -157,17 +158,19 @@ void MergeQueue::Slot::wait() {
 }
 
 void MergeQueue::wait() {
-    for (auto& slot : slots) slot.wait();
+    for (auto& slot : slots) if (slot) slot->wait();
 }
 
 MergeQueue::~MergeQueue() {
     for (auto& slot : slots) {
-        try { slot.wait(); } catch (...) { /* Device lost during teardown. */ }
+        try { if (slot) slot->wait(); } catch (...) { /* Device lost during teardown. */ }
     }
 }
 
 std::uint32_t* MergeQueue::inputData(CaptureTimings* timings) {
-    auto& slot = slots[frames % slots.size()];
+    auto& slotOpt = slots[frames % slots.size()];
+    if (!slotOpt) slotOpt.emplace();
+    auto& slot = *slotOpt;
     slot.wait();
     if (timings) timings->mark("reuseSlotWait");
     if (!slot.upload) slot.upload = gpu.tensorT<std::uint32_t>(packedWords, host);
@@ -239,7 +242,9 @@ MergeQueue::Recording MergeQueue::beginFrame(const Warp* warp, float noiseS, flo
         !std::isfinite(exposure) || exposure <= 0)
         throw std::invalid_argument("Invalid frame or noise/exposure parameters");
     const unsigned current = frames % slots.size();
-    auto& slot = slots[current];
+    auto& slotOpt = slots[current];
+    if (!slotOpt) slotOpt.emplace();
+    auto& slot = *slotOpt;
     auto sequence = gpu.sequence();
     std::unique_ptr<GpuTimings> stamps;
     if (gpuTimings) {
@@ -257,7 +262,7 @@ MergeQueue::Recording MergeQueue::beginFrame(const Warp* warp, float noiseS, flo
 }
 
 void MergeQueue::submit(Recording& frame) {
-    auto& slot = slots[frames % slots.size()];
+    auto& slot = *slots[frames % slots.size()];
     if (frame.timestamps) frame.timestamps->endBatch();
     slot.pending = frame.sequence->evalAsync();
     slot.timestamps = std::move(frame.timestamps);
@@ -291,40 +296,55 @@ void MergeQueue::finishPhased(float sensorS, float sensorO, CaptureTimings* wall
     if (wall) wall->mark("mergeTailWait");
     if (!guardSupport || !frames) throw std::logic_error("Missing Phased estimates");
     const auto i = frames % accumulator.size();
+    for (auto& slot : slots) slot.reset();
+    sourceFrame.reset();
+    rapid.reference.reset();
+    rapid.proxy.reset();
+    alignedCoverage.reset();
+    accumulator[1 - i].reset();
+    guarded[1 - i].reset();
+
     const auto w = support->getX(), h = support->getY();
-    auto sequence = gpu.sequence();
-    GpuTimings stamps(gpu, *sequence, device);
-    stamps.begin("phasedDetail");
-    betweenDispatches(*sequence, {guarded[i], accumulator[i], guardSupport, guardSquares,
-                                  support, squaredSupport, rapid.stencil, aligned});
-    TensorPass detailPass, horizontalPass, selectPass;
-    using Detail = shaders::phased_detail;
-    auto detail = detailPass.useProgram(gpu, *sequence, assets::phased_detail, w, h);
-    detail.setVar(Detail::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
-    detail.setVar(Detail::cfaShift, {geometry.shiftX, geometry.shiftY});
-    detail.setVar(Detail::noiseS, sensorS);
-    detail.setVar(Detail::noiseO, sensorO);
-    detail.bindInputs(Detail::Stable(guarded[i]), Detail::StableMass(guardSupport),
-                      Detail::StableSquares(guardSquares), Detail::Mass(support), Detail::Squares(squaredSupport))
-          .writeTo(Detail::Detail(rapid.stencil));
-    betweenDispatches(*sequence, {rapid.stencil, support, guardSupport});
-    stamps.begin("phasedHorizontal");
-    using Horizontal = shaders::phased_horizontal;
-    auto horizontal = horizontalPass.useProgram(gpu, *sequence, assets::phased_horizontal, w, h);
-    horizontal.setVar(Horizontal::extent, {int(w), int(h)});
-    horizontal.bindInputs(Horizontal::InputStats(rapid.stencil)).writeTo(Horizontal::Output(support));
-    betweenDispatches(*sequence, {support});
-    stamps.begin("phasedSelect");
-    using Select = shaders::phased_select;
-    auto select = selectPass.useProgram(gpu, *sequence, assets::phased_select, w, h);
-    select.setVar(Select::extent, {int(w), int(h)});
-    select.bindInputs(Select::InputStats(support), Select::LocalStats(rapid.stencil),
-                      Select::Stable(guarded[i]), Select::Direct(accumulator[i]), Select::Effective(guardSupport))
-          .writeTo(Select::Output(aligned));
-    stamps.endBatch();
-    sequence->eval();
-    stamps.collect();
-    accumulator[i] = aligned;
+    {
+        auto sequence = gpu.sequence();
+        GpuTimings stamps(gpu, *sequence, device);
+        stamps.begin("phasedDetail");
+        betweenDispatches(*sequence, {guarded[i], accumulator[i], guardSupport, guardSquares,
+                                      support, squaredSupport, rapid.stencil, aligned});
+        TensorPass detailPass, horizontalPass, selectPass;
+        using Detail = shaders::phased_detail;
+        auto detail = detailPass.useProgram(gpu, *sequence, assets::phased_detail, w, h);
+        detail.setVar(Detail::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
+        detail.setVar(Detail::cfaShift, {geometry.shiftX, geometry.shiftY});
+        detail.setVar(Detail::noiseS, sensorS);
+        detail.setVar(Detail::noiseO, sensorO);
+        detail.bindInputs(Detail::Stable(guarded[i]), Detail::StableMass(guardSupport),
+                          Detail::StableSquares(guardSquares), Detail::Mass(support), Detail::Squares(squaredSupport))
+              .writeTo(Detail::Detail(rapid.stencil));
+        betweenDispatches(*sequence, {rapid.stencil, support, guardSupport});
+        stamps.begin("phasedHorizontal");
+        using Horizontal = shaders::phased_horizontal;
+        auto horizontal = horizontalPass.useProgram(gpu, *sequence, assets::phased_horizontal, w, h);
+        horizontal.setVar(Horizontal::extent, {int(w), int(h)});
+        horizontal.bindInputs(Horizontal::InputStats(rapid.stencil)).writeTo(Horizontal::Output(support));
+        betweenDispatches(*sequence, {support});
+        stamps.begin("phasedSelect");
+        using Select = shaders::phased_select;
+        auto select = selectPass.useProgram(gpu, *sequence, assets::phased_select, w, h);
+        select.setVar(Select::extent, {int(w), int(h)});
+        select.bindInputs(Select::InputStats(support), Select::LocalStats(rapid.stencil),
+                          Select::Stable(guarded[i]), Select::Direct(accumulator[i]), Select::Effective(guardSupport))
+              .writeTo(Select::Output(aligned));
+        stamps.endBatch();
+        sequence->eval();
+        stamps.collect();
+    }
+    accumulator[i] = std::move(aligned);
+    guarded[i].reset();
+    guardSquares.reset();
+    support.reset();
+    squaredSupport.reset();
+    rapid.stencil.reset();
 }
 
 std::vector<float> MergeQueue::effectiveCounts() {

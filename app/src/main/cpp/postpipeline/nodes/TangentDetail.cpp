@@ -19,6 +19,9 @@ class TangentDetail final : public PostNode {
 void TangentDetail::run(PostState& s) {
     using namespace shaders;
     if (s.settings.noiseS <= 0 && s.settings.noiseO <= 0) return;
+    // Release Bayer/demosaic scratch allocations before TangentDetail's full-res buffers.
+    s.releaseCfa();
+    s.flushBatch();
     // The scalar model already describes the merge. With per-quad support,
     // each noise estimate divides the single-frame variance by its local count.
     const auto* support = s.validDenoiseSupport();

@@ -32,15 +32,17 @@ template <class Pass> void rotate(PostState& s, const DisplaySettings& display, 
 
 void RotateWatermark::run(PostState& s) {
     const auto& w = display.watermark;
-    s.displayOutput = sink_;
+    const auto out = sink_.memory ? sink_ : s.sdr(sink_.size);
+    s.displayOutput = out;
     if (w.pixels.empty()) {
-        rotate<rotate0>(s, display, s.rgb, sink_);
+        rotate<rotate0>(s, display, s.rgb, out);
     } else {
         if (w.size.x <= 0 || w.size.y <= 0 || w.pixels.size() != uint64_t(w.size.x) * w.size.y * 2 ||
             !fitsPostImage(s.gpu.getDeviceProperties().limits, w.size))
             throw std::invalid_argument("Invalid RGBA16F watermark");
-        rotate<rotate1>(s, display, s.uploadRgba(w), sink_);
+        rotate<rotate1>(s, display, s.uploadRgba(w), out);
     }
+    s.releaseLinearBuffers();
 }
 
 PHOTON_NODE(RotateWatermark, (const DisplaySettings&, Sdr));

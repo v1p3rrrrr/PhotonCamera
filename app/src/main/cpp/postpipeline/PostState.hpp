@@ -67,6 +67,19 @@ struct PostState {
     Plane<Format::r32f> fullFloat(Size size) const;
     void upload(const Resources& buffers) const;
     SampledR16f uploadLinearR16f(const std::vector<uint16_t>& texels, Size size) const;
+    void flushBatch();
+    void releaseCfa() { mergedBayer = {}; cfa = {}; }
+    void releaseLinearBuffers() {
+        mergedBayer = {};
+        cfa = {};
+        rgb = {};
+        destination = {};
+        alternate = {};
+        exposureCurve = {};
+        gainMap = {};
+        kernelTexture = {};
+        inferredTexture = {};
+    }
     void download(const Resources& buffers, bool resumeStage = true);
     std::shared_ptr<kp::TensorT<uint32_t>> readbackSdr(const Sdr& plane, bool resumeStage = true);
     std::vector<uint32_t> readbackRgba(const Rgba& plane);

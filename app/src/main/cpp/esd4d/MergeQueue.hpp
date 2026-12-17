@@ -4,6 +4,7 @@
 #include "Shader.hpp"
 #include "framework/kompute/ComputeContext.hpp"
 #include "framework/kompute/GpuTimings.hpp"
+#include <optional>
 
 namespace photon::esd4d {
 
@@ -89,7 +90,7 @@ class MergeQueue {
     RapidCache rapid;
     std::array<MergeImage, 2> guarded;
     MergeImage guardSupport, guardSquares;
-    std::array<Slot, 2> slots;
+    std::array<std::optional<Slot>, 2> slots;
     std::uint32_t frames = 0;
     // The reference already contributes one long exposure.
     std::uint32_t longCount = 2, shortCount = 1;

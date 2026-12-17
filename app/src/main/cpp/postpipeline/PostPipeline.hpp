@@ -129,7 +129,7 @@ struct SdrReadback {
     std::shared_ptr<const uint32_t> pixels;
 };
 SdrReadback renderPostReadback(gpu::ComputeContext&, Size image, const uint16_t* merged,
-                               std::size_t sampleCount, const PostPipelineSettings&, SdrImage* ultraHdrGainMap,
+                               std::size_t sampleCount, const PostPipelineSettings&, SdrReadback* ultraHdrGainMap,
                                float gainMapScale);
 
 // Borrows the input until return. The RGBA8 output is valid during the synchronous callback.

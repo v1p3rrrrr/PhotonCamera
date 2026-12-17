@@ -50,10 +50,18 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
             const auto start = CaptureTimings::Clock::now();
             PreciseAlignment matcher(options, preview.reference, noise);
             std::vector<std::uint16_t>().swap(preview.reference);
+            constexpr std::size_t maxLead = 2;
             const auto ready = CaptureTimings::Clock::now();
-            CaptureTimings::Duration decodeTime{}, repairWait{};
+            CaptureTimings::Duration decodeTime{}, repairWait{}, throttleWait{};
             const bool overlap = preview.repairs.valid();
             for (; i < order_.size() && !stop_.load(); ++i) {
+                if (i >= maxLead) {
+                    const auto throttleStart = CaptureTimings::Clock::now();
+                    std::unique_lock<std::mutex> lock(gateMutex_);
+                    gateCv_.wait(lock, [&] { return stop_.load() || i < consumed_ + maxLead; });
+                    throttleWait += CaptureTimings::Clock::now() - throttleStart;
+                    if (stop_.load()) break;
+                }
                 auto& frame = frames_[order_[i]];
                 auto decodeStart = CaptureTimings::Clock::now();
                 // Unpack into private storage. The verifier may still be reading
@@ -81,7 +89,7 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
                 timings->add("referencePyramid", ready - start);
                 if (overlap) timings->add("hotPixelWait", repairWait);
                 timings->add("decodeRaw10", decodeTime);
-                timings->add("matchFrames", done - ready - decodeTime - repairWait);
+                timings->add("matchFrames", done - ready - decodeTime - repairWait - throttleWait);
             }
         } catch (...) {
             if (i == slots.size()) throw;
@@ -93,7 +101,11 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
 
 BurstAlignment::~BurstAlignment() {
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
-    stop_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(gateMutex_);
+        stop_.store(true);
+    }
+    gateCv_.notify_all();
     if (worker_.valid()) worker_.wait();
 #endif
 }
@@ -113,7 +125,17 @@ std::optional<MatchedFrame> BurstAlignment::awaitNextFrame() {
     else if (worker_.valid()) warp = fields_[nextPosition_].get();
 #endif
     ++nextPosition_;
-    return MatchedFrame{index, std::move(frame), std::move(warp)};
+    MatchedFrame matched{index, std::move(frame), std::move(warp)};
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+    if (worker_.valid()) {
+        {
+            std::lock_guard<std::mutex> lock(gateMutex_);
+            consumed_ = nextPosition_;
+        }
+        gateCv_.notify_one();
+    }
+#endif
+    return matched;
 }
 
 } // namespace photon::esd4d

@@ -7,12 +7,12 @@ namespace photon::android {
 struct NativeFrame {
     std::unique_ptr<gpu::ComputeContext> context;
     post::SdrReadback base;
-    post::SdrImage gain;
+    post::SdrReadback gain;
     float gainScale;
     float gainMax = 0;
 
     NativeFrame(std::unique_ptr<gpu::ComputeContext> ctx, post::SdrReadback pixels,
-               post::SdrImage gainMap, float scale)
+               post::SdrReadback gainMap, float scale)
         : context(std::move(ctx)), base(std::move(pixels)), gain(std::move(gainMap)), gainScale(scale) {}
     void writeBase(int fd, int quality, const std::vector<uint8_t>& app1) const;
     void normalizeGain();
